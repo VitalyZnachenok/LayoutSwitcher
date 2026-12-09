@@ -34,6 +34,37 @@ final class NGramTests: XCTestCase {
         XCTAssertEqual(detector.isWrongLayout(word: "сообщение", converted: "cjj,otybt", typedLanguage: "ru", otherLanguage: "en"), false)
     }
     
+    private func enTyped(_ word: String) -> Bool? {
+        detector.isWrongLayout(word: word, converted: LayoutConverter.convert(word, currentLayoutIsRussian: false),
+                               typedLanguage: "en", otherLanguage: "ru")
+    }
+    
+    func testEnglishWithApostropheNotFlagged() {
+        // В алфавите английской модели нет апострофа; раньше это давало «don't» → «вщтэе».
+        for w in ["don't", "it's", "that's", "can't", "I'm", "we're", "o'clock"] {
+            XCTAssertEqual(enTyped(w), false, w)
+        }
+    }
+    
+    func testEnglishWithPunctuationNotFlagged() {
+        // «, . ;» в английской раскладке входят в слово (это «б ю ж»), но обычный
+        // английский текст со знаками препинания исправляться не должен.
+        for w in ["hello,", "world.", "because;", "u.s.", "i.e.", "a.b.c", "i...", "...", "ok,", "self.name", "arr[i]"] {
+            XCTAssertEqual(enTyped(w), false, w)
+        }
+    }
+    
+    func testRussianWordsWithPunctuationKeysDetected() {
+        // хорошо, любовь, будет, жизнь, Дэвид, это, объявление, может
+        for w in ["[jhjij", "k.,jdm", ",eltn", ";bpym", "L'dbl", "'nj", "j,]zdktybt", "vj;tn"] {
+            XCTAssertEqual(enTyped(w), true, w)
+        }
+    }
+    
+    func testEnglishContractionTypedInRussianLayoutDetected() {
+        XCTAssertEqual(detector.isWrongLayout(word: "вщтэе", converted: "don't", typedLanguage: "ru", otherLanguage: "en"), true)
+    }
+    
     func testMissingModelReturnsNil() {
         XCTAssertNil(detector.isWrongLayout(word: "hola", converted: "рщдф", typedLanguage: "es", otherLanguage: "ru"))
     }

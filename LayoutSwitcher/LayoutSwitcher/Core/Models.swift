@@ -62,8 +62,8 @@ enum HotKeyMode: String, Codable, Equatable, Sendable, CaseIterable {
     }
     
     /// Для пользовательской комбинации event tap должен уметь глотать событие
-    /// (`.defaultTap`); остальные режимы только слушают. Смена этого признака —
-    /// единственный случай, когда tap нужно пересоздавать.
+    /// (`.defaultTap`); остальные режимы сами по себе только слушают. Итоговое
+    /// решение — `HotKeyConfiguration.needsBlockingTap`.
     var needsBlockingTap: Bool { self == .customHotkey }
 }
 
@@ -148,6 +148,12 @@ struct HotKeyConfiguration: Codable, Equatable, Sendable {
             ].compactMap { $0 }
             return components.joined()
         }
+    }
+    
+    /// Блокирующий tap нужен не только custom-комбинации, но и авто-исправлению:
+    /// на время замены слова нажатия пользователя удерживаются (см. InputHold).
+    var needsBlockingTap: Bool {
+        hotKeyMode.needsBlockingTap || autoSwitchMode == .autoSwitch
     }
     
     var isValid: Bool {
@@ -239,6 +245,7 @@ enum KeyCode {
     static let space: UInt16 = 0x31    // Пробел
     static let `return`: UInt16 = 0x24 // Enter/Return
     static let tab: UInt16 = 0x30      // Tab
+    static let keypadEnter: UInt16 = 0x4C
     static let delete: UInt16 = 0x33   // Backspace
     static let forwardDelete: UInt16 = 0x75
     static let escape: UInt16 = 0x35
@@ -267,4 +274,8 @@ enum Timing {
     static let clipboardPollInterval: UInt64 = 10_000_000  // 10ms - шаг опроса буфера обмена
     static let clipboardPollTimeout: UInt64 = 400_000_000  // 400ms - макс. ожидание копирования
     static let selectionKeyDelay: UInt64 = 3_000_000       // 3ms - шаг между нажатиями Shift+← при выделении
+    
+    /// Сроки удержания пользовательского ввода (в секундах, см. InputHold).
+    static let analysisHold: TimeInterval = 0.25    // пока детектор решает, исправлять ли слово
+    static let conversionHold: TimeInterval = 3.0   // пока идёт сама замена
 }

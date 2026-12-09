@@ -86,6 +86,49 @@ final class NGramLanguageModel {
         }
         return total / Double(seq.count - 2)
     }
+    
+    /// Оценка слова по фрагментам: символы вне алфавита модели (апостроф, дефис,
+    /// знаки препинания) не обнуляют оценку, а делят слово на части, каждая из
+    /// которых оценивается как отдельное слово.
+    struct FragmentScore {
+        /// Средний log₂ на переход по всем фрагментам (`unknownScore`, если букв нет).
+        let score: Double
+        /// Длина самого длинного фрагмента (0 — в слове нет букв этого алфавита).
+        let longestFragment: Int
+        /// Всё слово состоит из символов алфавита модели.
+        let isWhole: Bool
+    }
+    
+    func fragmentScore(_ word: String) -> FragmentScore {
+        var total = 0.0
+        var transitions = 0
+        var longest = 0
+        var isWhole = true
+        var current: [Int] = []
+        
+        func flush() {
+            guard !current.isEmpty else { return }
+            longest = max(longest, current.count)
+            let seq = [0, 0] + current + [0]
+            for i in 2..<seq.count {
+                total -= Double(table[(seq[i - 2] * n + seq[i - 1]) * n + seq[i]]) / Self.quant
+            }
+            transitions += seq.count - 2
+            current.removeAll(keepingCapacity: true)
+        }
+        
+        for ch in word.lowercased() {
+            if let i = index[ch] {
+                current.append(i)
+            } else {
+                isWhole = false
+                flush()
+            }
+        }
+        flush()
+        let score = transitions > 0 ? total / Double(transitions) : Self.unknownScore
+        return FragmentScore(score: score, longestFragment: longest, isWhole: isWhole)
+    }
 }
 
 // MARK: - N-gram detector
@@ -115,9 +158,14 @@ final class NGramLayoutDetector {
               let otherModel = NGramLanguageModel.load(language: otherLanguage, bundle: bundle) else {
             return nil
         }
-        let typedScore = typedModel.score(word)
-        let convertedScore = otherModel.score(converted)
-        return convertedScore - typedScore > Self.threshold
+        let typed = typedModel.fragmentScore(word)
+        let other = otherModel.fragmentScore(converted)
+        // Без букв сравнивать нечего: «...» — это не «ююю».
+        guard typed.longestFragment > 0, other.longestFragment > 0 else { return false }
+        // Одиночные буквы между знаками («I'm», «u.s.», «a.b.c», «i...») ничего не
+        // говорят о языке: однобуквенное «слово» модель всегда оценивает низко.
+        if !typed.isWhole && typed.longestFragment <= 1 { return false }
+        return other.score - typed.score > Self.threshold
     }
     
     func warmUp(languages: [String]) {
@@ -138,10 +186,20 @@ final class WrongLayoutDetector {
     
     /// nil — для одного из языков нет словаря; иначе результат проверки.
     func isWrongLayout(word: String, converted: String, typedLanguage: String, otherLanguage: String) -> Bool? {
-        guard word.allSatisfy({ $0.isLetter }) else { return false }
         guard let typedLang = resolve(typedLanguage), let otherLang = resolve(otherLanguage) else { return nil }
-        guard isMisspelled(word, language: typedLang) else { return false }
-        return !isMisspelled(converted, language: otherLang)
+        // Знаки внутри слова (апостроф, «;» на месте «ж» и т.п.) делят его на
+        // части; каждая проверяется словарём отдельно.
+        let typedParts = Self.letterFragments(word)
+        let convertedParts = Self.letterFragments(converted)
+        guard !typedParts.isEmpty, !convertedParts.isEmpty else { return false }
+        let typedIsWhole = typedParts.count == 1 && typedParts[0].count == word.count
+        if !typedIsWhole && typedParts.allSatisfy({ $0.count <= 1 }) { return false }
+        guard typedParts.contains(where: { isMisspelled($0, language: typedLang) }) else { return false }
+        return convertedParts.allSatisfy { !isMisspelled($0, language: otherLang) }
+    }
+    
+    nonisolated static func letterFragments(_ word: String) -> [String] {
+        word.split(whereSeparator: { !$0.isLetter }).map(String.init)
     }
     
     func warmUp(languages: [String]) {

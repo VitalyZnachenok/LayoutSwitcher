@@ -101,17 +101,21 @@ enum AXTextAccess {
         var after: String? = attribute(kAXValueAttribute, of: target.element)
         if setStatus != .success {
             Logger.conversion.debug("AX: set selected text returned \(setStatus.rawValue) — verifying field content")
-            // Замена могла примениться асинхронно — даём полю немного времени.
-            var attempts = 0
-            while after == nil || after == original, attempts < 5 {
-                Thread.sleep(forTimeInterval: 0.01)
-                after = attribute(kAXValueAttribute, of: target.element)
-                attempts += 1
-            }
+        }
+        // Замена могла примениться асинхронно (в том числе при ответе success:
+        // так ведут себя приложения, где текст живёт в другом процессе) — даём
+        // полю время. Иначе запоздавшая AX-замена наложится на замену через
+        // буфер обмена, и слово будет заменено дважды.
+        var attempts = 0
+        while after == original || (after == nil && setStatus != .success), attempts < 12 {
+            Thread.sleep(forTimeInterval: 0.01)
+            after = attribute(kAXValueAttribute, of: target.element)
+            attempts += 1
         }
         if let after {
             guard after != original else {
                 Logger.conversion.debug("AX: value unchanged after replacement — clipboard path")
+                restoreSelection(of: target)
                 return false
             }
             let ns = after as NSString
@@ -122,6 +126,7 @@ enum AXTextAccess {
         } else if setStatus != .success {
             // Ошибка и проверить нечем — считаем, что замены не было.
             Logger.conversion.debug("AX: cannot set selected text (\(setStatus.rawValue))")
+            restoreSelection(of: target)
             return false
         }
         
@@ -132,12 +137,38 @@ enum AXTextAccess {
         return true
     }
     
+    /// Возвращает выделение/курсор туда, где они были до попытки замены. Без этого
+    /// слово остаётся выделенным, и запасной путь через буфер обмена (←, Shift+←)
+    /// отсчитывает символы уже от начала слова и затирает текст перед ним.
+    private static func restoreSelection(of target: Target) {
+        var original = CFRange(location: target.selection.location, length: target.selection.length)
+        guard let value = AXValueCreate(.cfRange, &original) else { return }
+        AXUIElementSetAttributeValue(target.element, kAXSelectedTextRangeAttribute as CFString, value)
+    }
+    
     // MARK: Word lookup
+    
+    /// Диапазон слова, набранного пользователем (по данным трекера клавиш), если
+    /// текст поля перед курсором действительно им заканчивается. `gap` — сколько
+    /// символов-границ стоит между словом и курсором. Кавычки сравниваются с
+    /// точностью до «умной» подстановки. nil — в поле на этом месте другой текст.
+    nonisolated static func trackedWordRange(_ word: String, in value: NSString, before caret: Int, gap: Int) -> NSRange? {
+        let length = (word as NSString).length
+        let end = caret - gap
+        guard length > 0, gap >= 0, caret <= value.length, end - length >= 0 else { return nil }
+        let range = NSRange(location: end - length, length: length)
+        guard QuoteFolding.fold(value.substring(with: range)) == QuoteFolding.fold(word) else { return nil }
+        return range
+    }
     
     /// Диапазон последнего слова перед позицией `caret` (UTF-16). Между словом и
     /// курсором допускается до `maxSkip` пробелов/знаков препинания; перевод строки
-    /// прерывает поиск. nil, если слова нет.
-    nonisolated static func lastWordRange(in value: NSString, before caret: Int, maxSkip: Int = 4) -> NSRange? {
+    /// прерывает поиск. nil, если слова нет. `isWordCharacter` позволяет считать
+    /// частью слова знаки, на клавишах которых в другой раскладке пары стоят буквы.
+    nonisolated static func lastWordRange(
+        in value: NSString, before caret: Int, maxSkip: Int = 4,
+        isWordCharacter: (Character) -> Bool = WordTracker.isWordCharacter
+    ) -> NSRange? {
         let s = value as String
         guard caret >= 0, caret <= value.length,
               let caretIndex = String.Index(utf16Offset: caret, in: s) as String.Index? else { return nil }
@@ -147,7 +178,7 @@ enum AXTextAccess {
         while end > s.startIndex {
             let prev = s.index(before: end)
             let ch = s[prev]
-            if WordTracker.isWordCharacter(ch) { break }
+            if isWordCharacter(ch) { break }
             if ch.isNewline { return nil }
             skipped += 1
             if skipped > maxSkip { return nil }
@@ -157,7 +188,7 @@ enum AXTextAccess {
         var start = end
         while start > s.startIndex {
             let prev = s.index(before: start)
-            guard WordTracker.isWordCharacter(s[prev]) else { break }
+            guard isWordCharacter(s[prev]) else { break }
             start = prev
         }
         guard start < end else { return nil }

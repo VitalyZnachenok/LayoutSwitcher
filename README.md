@@ -34,6 +34,8 @@
   - Выкл;
   - Предупреждение звуком;
   - Авто-исправление (бета) — само меняет слово и переключает раскладку, со звуком при переключении.
+- **Слово определяется по клавишам, а не по символам.** Клавиша входит в слово, если даёт букву хотя бы в одной раскладке пары, поэтому «хорошо», набранное как `[jhjij`, или «любовь» (`k.,jdm`) конвертируются целиком. «Умные» кавычки, которые macOS подставляет при наборе, конвертируются как исходные клавиши: `L’dbl` → «Дэвид».
+- **Набор не смешивается с заменой.** Пока слово исправляется, нажатия клавиш придерживаются и воспроизводятся сразу после замены — уже в новой раскладке. Перед вставкой через буфер обмена приложение проверяет, что выделено именно набранное слово, иначе отменяет исправление. Горячая клавиша сразу после авто-исправления отменяет его.
 - **Список исключённых приложений** — детекция не работает в выбранных программах.
 - **Защита полей паролей.** Приложение не трогает поля защищённого ввода (secure input / secure text fields).
 - **Запуск при старте системы** (Launch at Login).
@@ -115,6 +117,8 @@ Typed `ghbdtn` instead of `привет`? Press a hotkey and LayoutSwitcher inst
   - Off;
   - Warning sound;
   - Auto-correct (beta) — replaces the word and switches the layout automatically, with a sound on switch.
+- **Words are tracked by keys, not characters.** A key belongs to the word if it produces a letter in at least one layout of the pair, so «хорошо» typed as `[jhjij` or «любовь» (`k.,jdm`) is converted as a whole. Smart quotes substituted by macOS while typing are converted as the keys they came from: `L’dbl` → «Дэвид».
+- **Typing never mixes with the replacement.** While a word is being corrected, key presses are held and replayed right after the replacement — already in the new layout. Before pasting via the clipboard the app verifies that exactly the typed word is selected, otherwise the correction is cancelled. Pressing the hotkey right after an auto-correction undoes it.
 - **Per-app exclusion list** — detection is disabled in selected apps.
 - **Password/secure-field protection.** The app skips secure input (secure input / secure text fields).
 - **Launch at Login.**

@@ -4,7 +4,8 @@
 //
 //  Глобальный event tap, распознавание горячих клавиш, отслеживание набираемого
 //  слова, автодетекция неправильной раскладки и сама конвертация
-//  (Accessibility → откат на буфер обмена).
+//  (Accessibility → откат на буфер обмена). На время замены нажатия
+//  пользователя удерживаются (InputHold), чтобы не смешиваться с синтетическими.
 //
 
 import AppKit
@@ -46,6 +47,14 @@ final class HotKeyManager: ObservableObject {
     private nonisolated(unsafe) var cachedModifierFlags: UInt = 0
     private nonisolated(unsafe) var cachedAutoSwitchMode: AutoSwitchMode = .off
     private nonisolated(unsafe) var cachedMinWordLength: Int = 3
+    /// Текущий tap создан блокирующим (может глотать события и удерживать ввод).
+    private nonisolated(unsafe) var cachedTapBlocking = false
+    /// Клавиши (код + Shift), дающие букву хотя бы в одной раскладке пары.
+    /// Меняется только на потоке event tap.
+    private nonisolated(unsafe) var wordKeys = Set<UInt16>()
+    
+    /// Удержание пользовательского ввода на время анализа и замены слова.
+    private let inputHold = InputHold()
     
     private let settings: SettingsManager
     private let detection = LayoutDetectionService()
@@ -107,9 +116,11 @@ final class HotKeyManager: ObservableObject {
         cachedMinWordLength = config.minWordLength
         let minInterval = config.minDoubleShiftInterval
         let maxInterval = config.maxDoubleShiftInterval
+        let keys = DynamicKeyMapping.wordKeys(layout1ID: config.layout1ID, layout2ID: config.layout2ID)
         performOnEventThread { [weak self] in
             guard let self else { return }
             self.doubleTap = DoubleTapDetector(minInterval: minInterval, maxInterval: maxInterval)
+            self.wordKeys = keys
             self.tracker.reset()
         }
         Logger.hotkeys.debug("Configuration cached: mode=\(self.cachedHotKeyMode.rawValue), autoSwitch=\(self.cachedAutoSwitchMode.rawValue)")
@@ -126,11 +137,19 @@ final class HotKeyManager: ObservableObject {
                 // слушающий). Любая другая настройка (громкость, звуки, пара
                 // раскладок) tap не касается — лишнее пересоздание только
                 // провоцирует «протухшие» разрешения TCC.
-                let needsBlocking = self.settings.configuration.hotKeyMode.needsBlockingTap
+                let needsBlocking = self.settings.configuration.needsBlockingTap
                 if self.eventTap == nil || needsBlocking != self.tapIsBlocking {
                     self.setupEventTap()
                 }
             }
+            .store(in: &cancellables)
+        
+        // Набор раскладок изменился — пересчитываем клавиши слова для новой пары
+        // (с небольшой задержкой: сначала LayoutManager должен сбросить свои кэши).
+        DistributedNotificationCenter.default()
+            .publisher(for: NSNotification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String))
+            .delay(for: .milliseconds(300), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.updateCachedConfiguration() }
             .store(in: &cancellables)
     }
     
@@ -158,6 +177,9 @@ final class HotKeyManager: ObservableObject {
     // MARK: - Event tap
     
     private func tearDownEventTap() {
+        // Без tap удержанные нажатия некому выпускать по таймауту — отдаём сразу.
+        cachedTapBlocking = false
+        inputHold.end()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -187,8 +209,9 @@ final class HotKeyManager: ObservableObject {
                         (1 << CGEventType.rightMouseDown.rawValue)
         
         // .listenOnly гарантирует, что события ВСЕГДА проходят к системе; блокирующий
-        // tap нужен только custom-комбинации, чтобы её символ не попадал в текст.
-        let blocking = cachedHotKeyMode.needsBlockingTap
+        // tap нужен custom-комбинации (чтобы её символ не попадал в текст) и
+        // авто-исправлению (чтобы удерживать ввод на время замены слова).
+        let blocking = settings.configuration.needsBlockingTap
         let tapOptions: CGEventTapOptions = blocking ? .defaultTap : .listenOnly
         
         guard let eventTap = CGEvent.tapCreate(
@@ -209,7 +232,7 @@ final class HotKeyManager: ObservableObject {
                 }
                 
                 let shouldBlock = manager.handleTapEvent(event, type: type)
-                if shouldBlock && manager.cachedHotKeyMode.needsBlockingTap {
+                if shouldBlock && manager.cachedTapBlocking {
                     return nil
                 }
                 return Unmanaged.passUnretained(event)
@@ -222,6 +245,7 @@ final class HotKeyManager: ObservableObject {
         
         self.eventTap = eventTap
         self.tapIsBlocking = blocking
+        self.cachedTapBlocking = blocking
         
         runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
         if let rl = eventRunLoop {
@@ -277,6 +301,25 @@ final class HotKeyManager: ObservableObject {
         }
     }
     
+    /// После замены слово стоит на том же месте, только в другой раскладке:
+    /// запоминаем его, чтобы повторное нажатие горячей клавиши вернуло всё назад.
+    private func rememberConvertedWord(_ text: String, gap: Int) {
+        let length = text.count
+        let kept = gap > 0
+            ? WordTracker.Snapshot(wordLength: 0, wordBeforeBoundaryLength: length, boundaryCount: gap, text: text)
+            : WordTracker.Snapshot(wordLength: length, wordBeforeBoundaryLength: 0, boundaryCount: 0, text: text)
+        performOnEventThread { [weak self] in
+            self?.tracker.restore(kept)
+        }
+    }
+    
+    /// Начинает удерживать нажатия пользователя. Работает только с блокирующим
+    /// tap: слушающий проглотить событие не может, и очередь осталась бы пустой.
+    nonisolated private func beginInputHold(timeout: TimeInterval) {
+        guard cachedTapBlocking else { return }
+        inputHold.begin(timeout: timeout)
+    }
+    
     // MARK: - Tap thread: event handling
     
     /// Точка входа из callback'а. Возвращает true, если событие нужно проглотить.
@@ -284,6 +327,10 @@ final class HotKeyManager: ObservableObject {
         // События, сгенерированные самим приложением (⌘C, ⌘V, Shift+←), не считаем.
         if event.getIntegerValueField(.eventSourceUserData) == SelfEventMarker.value {
             return false
+        }
+        // Идёт замена слова: нажатие откладывается и будет воспроизведено после неё.
+        if type == .keyDown, inputHold.intercept(event) {
+            return true
         }
         
         lastSnapshot = tracker.snapshot
@@ -414,7 +461,7 @@ final class HotKeyManager: ObservableObject {
             let flags = event.flags
             if keyCode == KeyCode.space {
                 trackerEvent = .space
-            } else if keyCode == KeyCode.return || keyCode == KeyCode.tab {
+            } else if keyCode == KeyCode.return || keyCode == KeyCode.tab || keyCode == KeyCode.keypadEnter {
                 trackerEvent = .newline
             } else if keyCode == KeyCode.delete {
                 trackerEvent = .backspace
@@ -428,7 +475,16 @@ final class HotKeyManager: ObservableObject {
                 var chars = [UniChar](repeating: 0, count: 4)
                 event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
                 guard length > 0, let ch = String(utf16CodeUnits: chars, count: length).first else { return }
-                trackerEvent = WordTracker.isWordCharacter(ch) ? .character(ch) : .punctuation
+                if Self.isNonPrinting(ch) {
+                    // F-клавиши и прочие управляющие: символа в тексте нет, а что
+                    // стало с курсором — неизвестно.
+                    trackerEvent = .cursorMove
+                } else if WordTracker.isWordCharacter(ch)
+                            || wordKeys.contains(DynamicKeyMapping.keyID(keyCode: keyCode, shift: flags.contains(.maskShift))) {
+                    trackerEvent = .character(ch)
+                } else {
+                    trackerEvent = .punctuation
+                }
             }
         default:
             return
@@ -436,7 +492,24 @@ final class HotKeyManager: ObservableObject {
         
         if let word = tracker.feed(trackerEvent) {
             guard cachedAutoSwitchMode != .off, word.count >= cachedMinWordLength else { return }
-            Task { @MainActor in await self.analyzeWord(word) }
+            // Пока главный поток решает, исправлять ли слово, следующие нажатия
+            // придерживаем: иначе они уйдут в текст в старой раскладке и сдвинут
+            // курсор относительно слова, которое предстоит заменить.
+            if cachedAutoSwitchMode == .autoSwitch {
+                beginInputHold(timeout: Timing.analysisHold)
+            }
+            Task { @MainActor in
+                await self.analyzeWord(word)
+                self.inputHold.end()
+            }
+        }
+    }
+    
+    /// Управляющие символы и символы функциональных клавиш (U+F700…), которые
+    /// `keyboardGetUnicodeString` возвращает для непечатных клавиш.
+    nonisolated private static func isNonPrinting(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains {
+            $0.properties.generalCategory == .control || $0.properties.generalCategory == .privateUse
         }
     }
     
@@ -474,24 +547,33 @@ final class HotKeyManager: ObservableObject {
     
     /// Авто-исправление: слово только что завершено границей, курсор стоит после
     /// «слово<граница>». Сначала Accessibility (прямое редактирование поля), иначе —
-    /// ⌘C/⌘V с выделением через Shift+←.
+    /// ⌘C/⌘V с выделением через Shift+← и проверкой, что выделено именно это слово.
     private func performAutoCorrection(word: String, converted: String, targetLayoutID: String) async {
         guard !isConverting else {
             Logger.conversion.debug("Auto-correction skipped: conversion in progress")
             return
         }
         isConverting = true
-        defer { isConverting = false }
+        beginInputHold(timeout: Timing.conversionHold)
+        defer {
+            inputHold.end()
+            isConverting = false
+        }
         
         let cfg = settings.configuration
+        let boundary = 1  // граница, на которой слово было завершено
+        
+        // Раскладку переключаем СРАЗУ: всё, что человек печатает дальше (и что
+        // сейчас удерживается), должно прийти уже в правильной раскладке.
+        LayoutManager.switchTo(layoutID: targetLayoutID)
         
         if cfg.useAccessibilityReplacement, let target = AXTextAccess.focusedTextTarget(), !target.isSecure,
            target.selection.length == 0,
-           let range = AXTextAccess.lastWordRange(in: target.value, before: target.selection.location),
-           target.value.substring(with: range) == word {
+           let range = AXTextAccess.trackedWordRange(word, in: target.value,
+                                                     before: target.selection.location, gap: boundary) {
             let caret = target.selection.location + (converted as NSString).length - range.length
             if AXTextAccess.replace(range: range, with: converted, in: target, caretAt: caret) {
-                finishAutoCorrection(word: word, converted: converted, targetLayoutID: targetLayoutID, cfg: cfg)
+                finishAutoCorrection(word: word, converted: converted, boundary: boundary, cfg: cfg)
                 return
             }
             Logger.conversion.debug("Auto-correction: AX replacement unavailable — clipboard path")
@@ -499,11 +581,26 @@ final class HotKeyManager: ObservableObject {
         
         let pasteboard = NSPasteboard.general
         let clipboardState = ClipboardState(pasteboard: pasteboard)
-        let boundary = 1  // граница, на которой слово было завершено
         
         do {
             try await moveCursor(boundary, left: true)
             try await selectBack(word.count)
+            
+            // Счётчик клавиш — не то же самое, что текст в поле: автозамена,
+            // автодополнение и парные скобки меняют его без нашего ведома. Вставляем,
+            // только если выделилось ровно то слово, которое было набрано.
+            let beforeCopy = pasteboard.changeCount
+            try await simulateKeyPress(key: KeyCode.c, modifiers: .maskCommand)
+            let selected = await waitForCopiedText(initialChangeCount: beforeCopy, pasteboard: pasteboard)
+            guard let selected, QuoteFolding.fold(selected) == QuoteFolding.fold(word) else {
+                Logger.conversion.info("Auto-correction cancelled: text before cursor is not the typed word")
+                // → снимает выделение (курсор встаёт в его правый край), затем
+                // возвращаемся за границу.
+                try await moveCursor(1, left: false)
+                try await moveCursor(boundary, left: false)
+                clipboardState.restore(to: pasteboard)
+                return
+            }
             
             pasteboard.clearContents()
             pasteboard.setString(converted, forType: .string)
@@ -511,19 +608,22 @@ final class HotKeyManager: ObservableObject {
             try await simulateKeyPress(key: KeyCode.v, modifiers: .maskCommand)
             try await moveCursor(boundary, left: false)
             
+            finishAutoCorrection(word: word, converted: converted, boundary: boundary, cfg: cfg)
+            // Замена и возврат курсора уже в очереди событий — отложенный ввод
+            // можно выпускать, не дожидаясь восстановления буфера обмена.
+            inputHold.end()
+            
             try await Task.sleep(nanoseconds: Timing.restoreDelay)
             clipboardState.restore(to: pasteboard)
-            
-            finishAutoCorrection(word: word, converted: converted, targetLayoutID: targetLayoutID, cfg: cfg)
         } catch {
             Logger.conversion.error("Auto-correction failed: \(error)")
             clipboardState.restore(to: pasteboard)
         }
     }
     
-    private func finishAutoCorrection(word: String, converted: String, targetLayoutID: String, cfg: HotKeyConfiguration) {
-        LayoutManager.switchTo(layoutID: targetLayoutID)
-        resetWordTrackingFromMainActor()
+    private func finishAutoCorrection(word: String, converted: String, boundary: Int, cfg: HotKeyConfiguration) {
+        // Горячая клавиша сразу после авто-исправления отменяет его.
+        rememberConvertedWord(converted, gap: boundary)
         SoundManager.shared.playSound(named: cfg.wrongLayoutSoundName, volume: cfg.soundVolume)
         Logger.conversion.info("✅ Auto-corrected: '\(word)' → '\(converted)'")
     }
@@ -561,7 +661,11 @@ final class HotKeyManager: ObservableObject {
             return
         }
         isConverting = true
-        defer { isConverting = false }
+        beginInputHold(timeout: Timing.conversionHold)
+        defer {
+            inputHold.end()
+            isConverting = false
+        }
 
         let startTime = Date()
         Logger.conversion.info("Starting layout conversion...")
@@ -579,7 +683,7 @@ final class HotKeyManager: ObservableObject {
         let snapshot = lastSnapshot
         
         if cfg.useAccessibilityReplacement {
-            switch convertViaAccessibility(cfg: cfg) {
+            switch convertViaAccessibility(cfg: cfg, snapshot: snapshot) {
             case .done:
                 metrics.recordSuccess(duration: Date().timeIntervalSince(startTime), viaAccessibility: true)
                 await playSuccessSound()
@@ -601,16 +705,33 @@ final class HotKeyManager: ObservableObject {
         case unavailable
     }
     
+    /// Какие символы считать частью слова в тексте поля. Кроме букв — знаки
+    /// текущей раскладки, на клавишах которых в другой раскладке пары стоят
+    /// буквы: «k.,jdm» — это целиком «любовь», а не «k.,» + «jdm».
+    private func wordCharacterPredicate(cfg: HotKeyConfiguration) -> (Character) -> Bool {
+        guard let side = LayoutManager.currentSide(layout1ID: cfg.layout1ID, layout2ID: cfg.layout2ID) else {
+            return WordTracker.isWordCharacter
+        }
+        let aliases = DynamicKeyMapping.letterAliases(from: side.current, to: side.other)
+        return { WordTracker.isWordCharacter($0) || aliases.contains($0) }
+    }
+    
     /// Путь через Accessibility: читаем выделение (или последнее слово перед
     /// курсором) прямо из поля и заменяем его на месте.
-    private func convertViaAccessibility(cfg: HotKeyConfiguration) -> AXOutcome {
+    private func convertViaAccessibility(cfg: HotKeyConfiguration, snapshot: WordTracker.Snapshot) -> AXOutcome {
         guard let target = AXTextAccess.focusedTextTarget() else { return .unavailable }
         if target.isSecure { return .failed(.secureField) }
         
+        let caretLocation = target.selection.location
         let range: NSRange
         if target.selection.length > 0 {
             range = target.selection
-        } else if let wordRange = AXTextAccess.lastWordRange(in: target.value, before: target.selection.location) {
+        } else if let typed = snapshot.trackedText,
+                  let tracked = AXTextAccess.trackedWordRange(typed, in: target.value, before: caretLocation, gap: snapshot.gap) {
+            // Точнее всего — слово, которое мы сами видели по нажатиям клавиш.
+            range = tracked
+        } else if let wordRange = AXTextAccess.lastWordRange(in: target.value, before: caretLocation,
+                                                             isWordCharacter: wordCharacterPredicate(cfg: cfg)) {
             range = wordRange
         } else {
             return .unavailable
@@ -633,7 +754,11 @@ final class HotKeyManager: ObservableObject {
         }
         Logger.conversion.info("AX: '\(text.prefix(50))' → '\(converted.text.prefix(50))'")
         switchLayout(after: converted, cfg: cfg)
-        resetWordTrackingFromMainActor()
+        if target.selection.length > 0 {
+            resetWordTrackingFromMainActor()
+        } else {
+            rememberConvertedWord(converted.text, gap: caretLocation - NSMaxRange(range))
+        }
         return .done
     }
     
@@ -702,27 +827,21 @@ final class HotKeyManager: ObservableObject {
                 try await moveCursor(restoreCursorRight, left: false)
             }
             
-            // 6. Восстанавливаем оригинальный буфер обмена.
-            try await Task.sleep(nanoseconds: Timing.restoreDelay)
-            clipboardState.restore(to: pasteboard)
-            
-            // 7. Переключаем клавиатуру на раскладку сконвертированного текста.
+            // 6. Переключаем клавиатуру на раскладку сконвертированного текста.
             switchLayout(after: converted, cfg: cfg)
             if usedTracker {
-                // Курсор на прежнем месте, слово той же природы — оставляем счётчики,
+                // Курсор на прежнем месте, слово той же природы — запоминаем его,
                 // чтобы повторное нажатие сконвертировало его обратно.
-                var kept = snapshot
-                if kept.wordLength > 0 {
-                    kept.wordLength = converted.text.count
-                } else {
-                    kept.wordBeforeBoundaryLength = converted.text.count
-                }
-                performOnEventThread { [weak self] in
-                    self?.tracker.restore(kept)
-                }
+                rememberConvertedWord(converted.text, gap: snapshot.gap)
             } else {
                 resetWordTrackingFromMainActor()
             }
+            // Замена уже в очереди событий — отложенный ввод можно выпускать.
+            inputHold.end()
+            
+            // 7. Восстанавливаем оригинальный буфер обмена.
+            try await Task.sleep(nanoseconds: Timing.restoreDelay)
+            clipboardState.restore(to: pasteboard)
             
             metrics.recordSuccess(duration: Date().timeIntervalSince(startTime), viaAccessibility: false)
             await playSuccessSound()

@@ -67,7 +67,8 @@ enum DynamicKeyMapping {
         var out = String()
         out.reserveCapacity(text.count)
         for ch in text {
-            if let mapped = map[ch] {
+            // «Умные» кавычки ищем по символу клавиши, которой они набраны.
+            if let mapped = map[ch] ?? QuoteFolding.keyCharacter(for: ch).flatMap({ map[$0] }) {
                 out.append(mapped)
                 changed += 1
             } else {
@@ -77,6 +78,42 @@ enum DynamicKeyMapping {
         return (out, changed)
     }
     
+    // MARK: Word membership
+    
+    /// Код клавиши вместе с состоянием Shift — ключ множества `wordKeys`.
+    nonisolated static func keyID(keyCode: UInt16, shift: Bool) -> UInt16 {
+        keyCode << 1 | (shift ? 1 : 0)
+    }
+    
+    /// Клавиши, которые дают букву хотя бы в одной раскладке пары. Такая клавиша
+    /// продолжает слово, даже если в текущей раскладке на ней знак препинания:
+    /// «[», «;», «,», «.» на US — это «х», «ж», «б», «ю» на ЙЦУКЕН.
+    static func wordKeys(layout1ID: String, layout2ID: String) -> Set<UInt16> {
+        let (id1, id2) = LayoutManager.resolvePair(layout1ID: layout1ID, layout2ID: layout2ID)
+        var keys = Set<UInt16>()
+        for source in [id1, id2].compactMap({ LayoutManager.source(for: $0) }) {
+            for keycode in printableKeycodes {
+                for (shift, mod) in [(false, UInt32(0)), (true, shiftModifier)] {
+                    if translate(keycode: keycode, modifiers: mod, source: source)?.isLetter == true {
+                        keys.insert(keyID(keyCode: keycode, shift: shift))
+                    }
+                }
+            }
+        }
+        return keys
+    }
+    
+    /// Не-буквенные символы раскладки `fromID`, на клавишах которых в `toID`
+    /// стоят буквы. В тексте, набранном в `fromID`, они — часть слова.
+    static func letterAliases(from fromID: String, to toID: String) -> Set<Character> {
+        guard let from = LayoutManager.source(for: fromID),
+              let to = LayoutManager.source(for: toID) else { return [] }
+        let map = buildMap(from: from, fromID: fromID, to: to, toID: toID)
+        return Set(map.filter { !$0.key.isLetter && $0.value.isLetter }.keys)
+    }
+    
+    private static let shiftModifier = UInt32(shiftKey >> 8) & 0xFF
+    
     /// Строит (с кэшированием) карту символ→символ между двумя раскладками.
     private static func buildMap(from: TISInputSource, fromID: String,
                                  to: TISInputSource, toID: String) -> [Character: Character] {
@@ -84,7 +121,7 @@ enum DynamicKeyMapping {
         if let cached = cache[cacheKey] { return cached }
         
         var map: [Character: Character] = [:]
-        let modifiers: [UInt32] = [0, UInt32(shiftKey >> 8) & 0xFF]  // без Shift и с Shift
+        let modifiers: [UInt32] = [0, shiftModifier]  // без Shift и с Shift
         for keycode in printableKeycodes {
             for mod in modifiers {
                 guard let fromChar = translate(keycode: keycode, modifiers: mod, source: from),

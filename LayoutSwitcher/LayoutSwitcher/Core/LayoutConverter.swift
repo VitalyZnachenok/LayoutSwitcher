@@ -45,7 +45,9 @@ struct LayoutConverter {
     /// Конвертация с явно заданным направлением (без автодетекции).
     static func convert(_ text: String, currentLayoutIsRussian: Bool) -> String {
         let mapping = currentLayoutIsRussian ? rusToEng : engToRus
-        return String(text.map { mapping[$0] ?? $0 })
+        return String(text.map { ch in
+            mapping[ch] ?? QuoteFolding.keyCharacter(for: ch).flatMap { mapping[$0] } ?? ch
+        })
     }
     
     /// true, если в тексте больше символов русской раскладки, чем английской.
