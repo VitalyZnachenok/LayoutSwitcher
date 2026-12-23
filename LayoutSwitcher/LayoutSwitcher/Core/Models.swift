@@ -113,6 +113,9 @@ struct HotKeyConfiguration: Codable, Equatable, Sendable {
     var minWordLength: Int = 3
     var wrongLayoutSoundName: String = "Submarine"
     var excludedAppBundleIDs: [String] = []
+    /// Слова-исключения: детектор на них не реагирует (аббревиатуры вроде «DRF»,
+    /// имена команд и т.п.). Сравнение без учёта регистра.
+    var excludedWords: [String] = []
     var detectionEngine: DetectionEngine = .ngram
     
     // Пара раскладок для конвертации/переключения по точному ID.
@@ -156,6 +159,19 @@ struct HotKeyConfiguration: Codable, Equatable, Sendable {
         hotKeyMode.needsBlockingTap || autoSwitchMode == .autoSwitch
     }
     
+    /// Слово входит в словарь исключений. Регистр и знаки по краям не учитываются:
+    /// «drf,» — то же слово, что и «DRF».
+    func isExcludedWord(_ word: String) -> Bool {
+        guard !excludedWords.isEmpty else { return false }
+        let key = Self.exclusionKey(word)
+        return !key.isEmpty && excludedWords.contains { Self.exclusionKey($0) == key }
+    }
+    
+    /// Форма слова, по которой сравниваются исключения.
+    static func exclusionKey(_ word: String) -> String {
+        word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).lowercased()
+    }
+    
     var isValid: Bool {
         switch hotKeyMode {
         case .doubleShift, .doubleAlt:
@@ -176,6 +192,7 @@ extension HotKeyConfiguration {
         case minDoubleShiftInterval, maxDoubleShiftInterval
         case soundEnabled, successSoundName, errorSoundName, soundVolume
         case autoSwitchMode, minWordLength, wrongLayoutSoundName, excludedAppBundleIDs
+        case excludedWords
         case layout1ID, layout2ID
         case detectionEngine
         case useAccessibilityReplacement
@@ -201,6 +218,7 @@ extension HotKeyConfiguration {
         minWordLength = try c.decodeIfPresent(Int.self, forKey: .minWordLength) ?? defaults.minWordLength
         wrongLayoutSoundName = try c.decodeIfPresent(String.self, forKey: .wrongLayoutSoundName) ?? defaults.wrongLayoutSoundName
         excludedAppBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedAppBundleIDs) ?? defaults.excludedAppBundleIDs
+        excludedWords = try c.decodeIfPresent([String].self, forKey: .excludedWords) ?? defaults.excludedWords
         layout1ID = try c.decodeIfPresent(String.self, forKey: .layout1ID) ?? defaults.layout1ID
         layout2ID = try c.decodeIfPresent(String.self, forKey: .layout2ID) ?? defaults.layout2ID
         detectionEngine = try c.decodeIfPresent(DetectionEngine.self, forKey: .detectionEngine) ?? defaults.detectionEngine

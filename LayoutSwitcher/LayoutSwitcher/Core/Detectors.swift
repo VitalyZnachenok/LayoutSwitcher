@@ -269,12 +269,19 @@ final class LayoutDetectionService {
         let typedLanguage = LayoutManager.primaryLanguage(ofLayoutID: side.current)
         let otherLanguage = LayoutManager.primaryLanguage(ofLayoutID: side.other)
         
-        var converted = DynamicKeyMapping.convert(word, from: side.current, to: side.other)
-        if converted == nil, let typedLanguage, ["ru", "en"].contains(typedLanguage) {
-            converted = LayoutConverter.convert(word, currentLayoutIsRussian: typedLanguage == "ru")
+        func convert(_ text: String) -> String? {
+            if let result = DynamicKeyMapping.convert(text, from: side.current, to: side.other) { return result }
+            guard let typedLanguage, ["ru", "en"].contains(typedLanguage) else { return nil }
+            return LayoutConverter.convert(text, currentLayoutIsRussian: typedLanguage == "ru")
         }
-        guard let converted, converted != word else { return nil }
+        
+        guard let converted = convert(word), converted != word else { return nil }
         guard let typedLanguage, let otherLanguage, typedLanguage != otherLanguage else { return nil }
+        
+        if isExcluded(word: word, converted: converted, convert: convert, configuration: cfg) {
+            Logger.conversion.debug("Detection skipped: word is in the exclusion list")
+            return nil
+        }
         
         let hit: Bool
         switch cfg.detectionEngine {
@@ -292,5 +299,18 @@ final class LayoutDetectionService {
                                       typedLanguage: typedLanguage, otherLanguage: otherLanguage) ?? false
         }
         return hit ? Detection(converted: converted, targetLayoutID: side.other) : nil
+    }
+    
+    /// Исключение можно записать в любом из двух видов: как слово набрано («DRF»)
+    /// или во что оно превращается («ВКА»). Знак после слова может оказаться
+    /// клавишей-буквой другой раскладки («drf,» → «вкаб»), поэтому отдельно
+    /// сверяется конверсия слова без знаков по краям.
+    func isExcluded(word: String, converted: String, convert: (String) -> String?,
+                    configuration cfg: HotKeyConfiguration) -> Bool {
+        guard !cfg.excludedWords.isEmpty else { return false }
+        if cfg.isExcludedWord(word) || cfg.isExcludedWord(converted) { return true }
+        let core = word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard core != word, !core.isEmpty, let coreConverted = convert(core) else { return false }
+        return cfg.isExcludedWord(coreConverted)
     }
 }

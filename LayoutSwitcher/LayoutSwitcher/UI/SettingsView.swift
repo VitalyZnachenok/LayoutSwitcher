@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var isVisible = false
     @State private var isRecordingHotkey = false
     @State private var hotkeyRecorderMonitor: Any?
+    @State private var newExcludedWord = ""
     
     /// Список раскладок и имена исключённых приложений кэшируются: `body`
     /// перерисовывается при каждом движении ползунка, а TIS и NSWorkspace
@@ -373,6 +374,7 @@ struct SettingsView: View {
                     
                     soundPicker(title: L(.lblWarnSound), selection: $settings.configuration.wrongLayoutSoundName)
                     excludedAppsView
+                    excludedWordsView
                 }
                 .padding(.leading, 16)
             }
@@ -421,6 +423,67 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+    
+    private var excludedWordsView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L(.lblExcludedWords))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            
+            HStack {
+                TextField(L(.excludedWordsPlaceholder), text: $newExcludedWord)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .onSubmit { addExcludedWords() }
+                Button { addExcludedWords() } label: { Image(systemName: "plus") }
+                    .buttonStyle(.borderless)
+                    .help(L(.helpAddWord))
+                    .disabled(newExcludedWord.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            
+            if settings.configuration.excludedWords.isEmpty {
+                Text(L(.excludedWordsEmpty))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(settings.configuration.excludedWords, id: \.self) { word in
+                        HStack {
+                            Image(systemName: "textformat.abc")
+                                .foregroundStyle(.secondary)
+                            Text(word)
+                                .font(.system(.caption, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer()
+                            Button {
+                                settings.configuration.excludedWords.removeAll { $0 == word }
+                            } label: {
+                                Image(systemName: "trash").foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(L(.helpRemoveFromList))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+        }
+    }
+    
+    /// Добавляет слова из поля ввода: несколько слов можно разделить пробелом
+    /// или запятой. Дубликаты (без учёта регистра) пропускаются.
+    private func addExcludedWords() {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;"))
+        for raw in newExcludedWord.components(separatedBy: separators) {
+            let word = raw.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            guard !word.isEmpty, !settings.configuration.isExcludedWord(word) else { continue }
+            settings.configuration.excludedWords.append(word)
+            Logger.ui.info("Added excluded word: \(word)")
+        }
+        newExcludedWord = ""
     }
     
     private func addExcludedApp() {

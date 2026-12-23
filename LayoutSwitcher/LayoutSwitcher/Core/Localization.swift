@@ -65,6 +65,7 @@ enum LK: String {
     // Секция пары раскладок
     case secLayoutPair, layoutPairDesc, lblLayout1, lblLayout2, layoutAuto
     case lblExcludedApps, helpAddApp, excludedEmpty, helpRemoveFromList, openPanelTitle
+    case lblExcludedWords, excludedWordsPlaceholder, helpAddWord, excludedWordsEmpty
     // Секция замены текста
     case secReplacement, lblUseAX, axDesc
     // Секция звука
@@ -289,6 +290,11 @@ final class LocalizationManager: ObservableObject {
         .helpRemoveFromList: ["ru": "Удалить из списка", "en": "Remove from list"],
         .openPanelTitle: ["ru": "Выберите приложение для исключения",
                           "en": "Choose an app to exclude"],
+        .lblExcludedWords: ["ru": "Слова-исключения:", "en": "Excluded words:"],
+        .excludedWordsPlaceholder: ["ru": "Слово, например DRF", "en": "Word, e.g. DRF"],
+        .helpAddWord: ["ru": "Добавить слово", "en": "Add word"],
+        .excludedWordsEmpty: ["ru": "Список пуст. Добавьте слова, на которые детекция не должна реагировать; регистр не важен, несколько слов — через пробел или запятую",
+                              "en": "The list is empty. Add words that detection should ignore; case does not matter, separate several words with spaces or commas"],
 
         // Секция замены текста
         .secReplacement: ["ru": "Замена текста", "en": "Text replacement"],
